@@ -1,0 +1,417 @@
+"""
+HeartBeat - Головний файл з GUI
+
+Симулятор серцебиття та дихання з графіками в реальному часі
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+import matplotlib
+matplotlib.use('TkAgg')  # Важливо для Windows!
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+import matplotlib.animation as animation
+
+import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from models.user_profile import UserProfile, Sex, FitnessLevel, MedicalConditions
+from models.activity import (
+    Activity,
+    ActivityType,
+    create_rest_activity,
+    create_walk_activity,
+    create_run_activity,
+)
+from simulation.engine import SimulationEngine
+from localization.uk_UA import t
+from utils.signal_generator import generate_ecg_signal, generate_breathing_signal
+
+
+class HeartBeatApp:
+    """Головний клас додатку HeartBeat"""
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title(t("app_title"))
+        self.root.geometry("1200x800")
+
+        # Змінні
+        self.engine = None
+        self.current_metrics = {}
+
+        # Створення UI
+        self.create_widgets()
+
+    def create_widgets(self):
+        """Створити всі елементи інтерфейсу"""
+
+        # Головний контейнер
+        main_frame = ttk.Frame(self.root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+
+        # Налаштування сітки
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        main_frame.columnconfigure(1, weight=1)
+        main_frame.rowconfigure(1, weight=1)
+
+        # Ліва панель - параметри
+        self.create_parameters_panel(main_frame)
+
+        # Права панель - графіки
+        self.create_charts_panel(main_frame)
+
+        # Нижня панель - активності та контроль
+        self.create_control_panel(main_frame)
+
+    def create_parameters_panel(self, parent):
+        """Створити панель параметрів користувача"""
+        params_frame = ttk.LabelFrame(parent, text="Параметри користувача", padding="10")
+        params_frame.grid(row=0, column=0, rowspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), padx=5, pady=5)
+
+        # Зріст
+        ttk.Label(params_frame, text="Зріст (см):").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.height_var = tk.IntVar(value=175)
+        ttk.Entry(params_frame, textvariable=self.height_var, width=15).grid(row=0, column=1, pady=2)
+
+        # Вага
+        ttk.Label(params_frame, text="Вага (кг):").grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.weight_var = tk.DoubleVar(value=70)
+        ttk.Entry(params_frame, textvariable=self.weight_var, width=15).grid(row=1, column=1, pady=2)
+
+        # Вік
+        ttk.Label(params_frame, text="Вік (років):").grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.age_var = tk.IntVar(value=30)
+        ttk.Entry(params_frame, textvariable=self.age_var, width=15).grid(row=2, column=1, pady=2)
+
+        # Стать
+        ttk.Label(params_frame, text="Стать:").grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.sex_var = tk.StringVar(value="чоловіча")
+        sex_combo = ttk.Combobox(params_frame, textvariable=self.sex_var, width=13)
+        sex_combo['values'] = ("чоловіча", "жіноча")
+        sex_combo.grid(row=3, column=1, pady=2)
+
+        # Рівень тренованості
+        ttk.Label(params_frame, text="Тренованість:").grid(row=4, column=0, sticky=tk.W, pady=2)
+        self.fitness_var = tk.StringVar(value="середній")
+        fitness_combo = ttk.Combobox(params_frame, textvariable=self.fitness_var, width=13)
+        fitness_combo['values'] = ("новачок", "любитель", "середній", "спортсмен", "професіонал")
+        fitness_combo.grid(row=4, column=1, pady=2)
+
+        # Медичні стани
+        ttk.Label(params_frame, text="Медичні стани:", font=('Arial', 10, 'bold')).grid(
+            row=5, column=0, columnspan=2, sticky=tk.W, pady=(10, 2)
+        )
+
+        self.hypertension_var = tk.BooleanVar()
+        ttk.Checkbutton(params_frame, text="Гіпертонія", variable=self.hypertension_var).grid(
+            row=6, column=0, columnspan=2, sticky=tk.W
+        )
+
+        self.arrhythmia_var = tk.BooleanVar()
+        ttk.Checkbutton(params_frame, text="Аритмія", variable=self.arrhythmia_var).grid(
+            row=7, column=0, columnspan=2, sticky=tk.W
+        )
+
+        # Додаткові параметри
+        ttk.Label(params_frame, text="Стрес (%):").grid(row=8, column=0, sticky=tk.W, pady=(10, 2))
+        self.stress_var = tk.IntVar(value=20)
+        ttk.Scale(params_frame, from_=0, to=100, variable=self.stress_var, orient=tk.HORIZONTAL).grid(
+            row=8, column=1, sticky=(tk.W, tk.E), pady=2
+        )
+
+        # Відображення поточних значень
+        self.info_label = ttk.Label(params_frame, text="", font=('Arial', 9), foreground='blue')
+        self.info_label.grid(row=9, column=0, columnspan=2, pady=(10, 0))
+
+    def create_charts_panel(self, parent):
+        """Створити панель з графіками"""
+        charts_frame = ttk.LabelFrame(parent, text="Графіки в реальному часі", padding="10")
+        charts_frame.grid(row=0, column=1, rowspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), padx=5, pady=5)
+
+        # Створення фігури з двома графіками
+        self.fig = Figure(figsize=(8, 6), dpi=100)
+
+        # Графік ЧСС
+        self.ax1 = self.fig.add_subplot(211)
+        self.ax1.set_title('Частота серцевих скорочень (ЧСС)', fontsize=12, fontweight='bold')
+        self.ax1.set_xlabel('Час (с)')
+        self.ax1.set_ylabel('ЧСС (уд/хв)', color='red')
+        self.ax1.tick_params(axis='y', labelcolor='red')
+        self.ax1.grid(True, alpha=0.3)
+
+        # Графік дихання
+        self.ax2 = self.fig.add_subplot(212)
+        self.ax2.set_title('Частота дихання', fontsize=12, fontweight='bold')
+        self.ax2.set_xlabel('Час (с)')
+        self.ax2.set_ylabel('Дихання (вд/хв)', color='blue')
+        self.ax2.tick_params(axis='y', labelcolor='blue')
+        self.ax2.grid(True, alpha=0.3)
+
+        self.fig.tight_layout()
+
+        # Вбудувати в Tkinter
+        self.canvas = FigureCanvasTkAgg(self.fig, master=charts_frame)
+        self.canvas.draw()
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        # Панель метрик
+        metrics_frame = ttk.Frame(charts_frame)
+        metrics_frame.pack(fill=tk.X, pady=5)
+
+        self.metrics_label = ttk.Label(
+            metrics_frame,
+            text="Запустіть симуляцію для відображення метрик",
+            font=('Arial', 11),
+            foreground='green'
+        )
+        self.metrics_label.pack()
+
+    def create_control_panel(self, parent):
+        """Створити панель контролю та активностей"""
+        control_frame = ttk.Frame(parent, padding="10")
+        control_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=5)
+
+        # Кнопки контролю
+        button_frame = ttk.Frame(control_frame)
+        button_frame.pack(side=tk.LEFT, padx=5)
+
+        self.start_button = ttk.Button(
+            button_frame,
+            text="▶ СТАРТ",
+            command=self.start_simulation,
+            width=15
+        )
+        self.start_button.pack(side=tk.LEFT, padx=2)
+
+        self.stop_button = ttk.Button(
+            button_frame,
+            text="⏹ СТОП",
+            command=self.stop_simulation,
+            state=tk.DISABLED,
+            width=15
+        )
+        self.stop_button.pack(side=tk.LEFT, padx=2)
+
+        # Активності
+        activity_frame = ttk.LabelFrame(control_frame, text="Активності", padding="5")
+        activity_frame.pack(side=tk.LEFT, padx=20, fill=tk.BOTH, expand=True)
+
+        # Кнопки активностей
+        buttons_frame = ttk.Frame(activity_frame)
+        buttons_frame.pack(side=tk.TOP, fill=tk.X, pady=2)
+
+        activities = [
+            ("Спокій", ActivityType.REST),
+            ("Ходьба", ActivityType.WALK),
+            ("Біг", ActivityType.RUN),
+            ("Велосипед", ActivityType.CYCLE),
+        ]
+
+        self.activity_var = tk.StringVar(value=ActivityType.REST.value)
+
+        for i, (label, activity_type) in enumerate(activities):
+            ttk.Radiobutton(
+                buttons_frame,
+                text=label,
+                variable=self.activity_var,
+                value=activity_type.value,
+                command=self.change_activity
+            ).pack(side=tk.LEFT, padx=5)
+
+        # СЛАЙДЕРИ для параметрів
+        params_frame = ttk.Frame(activity_frame)
+        params_frame.pack(side=tk.TOP, fill=tk.X, pady=5)
+
+        # Швидкість для ходьби/бігу
+        ttk.Label(params_frame, text="Швидкість (км/год):").pack(side=tk.LEFT, padx=2)
+        self.speed_var = tk.DoubleVar(value=10.0)
+        speed_scale = ttk.Scale(params_frame, from_=2, to=25, variable=self.speed_var, orient=tk.HORIZONTAL, length=200)
+        speed_scale.pack(side=tk.LEFT, padx=2)
+        self.speed_label = ttk.Label(params_frame, text="10.0")
+        self.speed_label.pack(side=tk.LEFT, padx=2)
+
+        def update_speed_label(event=None):
+            self.speed_label.config(text=f"{self.speed_var.get():.1f}")
+            if self.engine and self.engine.running:
+                self.change_activity()
+
+        speed_scale.bind("<Motion>", update_speed_label)
+        speed_scale.bind("<ButtonRelease-1>", update_speed_label)
+
+    def start_simulation(self):
+        """Запустити симуляцію"""
+        try:
+            # Створення профілю
+            sex = Sex.MALE if self.sex_var.get() == "чоловіча" else Sex.FEMALE
+            fitness_map = {
+                "новачок": FitnessLevel.BEGINNER,
+                "любитель": FitnessLevel.AMATEUR,
+                "середній": FitnessLevel.INTERMEDIATE,
+                "спортсмен": FitnessLevel.ATHLETE,
+                "професіонал": FitnessLevel.PROFESSIONAL,
+            }
+
+            profile = UserProfile(
+                height=self.height_var.get(),
+                weight=self.weight_var.get(),
+                age=self.age_var.get(),
+                sex=sex,
+                fitness_level=fitness_map[self.fitness_var.get()],
+                stress_level=self.stress_var.get(),
+                medical_conditions=MedicalConditions(
+                    hypertension=self.hypertension_var.get(),
+                    arrhythmia=self.arrhythmia_var.get(),
+                )
+            )
+
+            # Відобразити ІМТ
+            self.info_label.config(
+                text=f"ІМТ: {profile.bmi} ({profile.bmi_category})\n"
+                     f"ЧСС спокою: {profile.resting_heart_rate} уд/хв"
+            )
+
+            # Створення активності
+            activity = create_rest_activity()
+
+            # Створення і запуск симулятора
+            self.engine = SimulationEngine(profile, activity, update_interval=0.5)
+            self.engine.subscribe(self.update_metrics)
+            self.engine.start()
+
+            # Запуск оновлення графіків
+            self.update_charts()
+
+            # Оновлення кнопок
+            self.start_button.config(state=tk.DISABLED)
+            self.stop_button.config(state=tk.NORMAL)
+
+            messagebox.showinfo("Успіх", "Симуляцію запущено!")
+
+        except Exception as e:
+            messagebox.showerror("Помилка", f"Не вдалося запустити симуляцію:\n{e}")
+
+    def stop_simulation(self):
+        """Зупинити симуляцію"""
+        if self.engine:
+            self.engine.stop()
+
+            # Показати підсумок
+            summary = self.engine.get_summary()
+            if summary:
+                message = (
+                    f"Тривалість: {summary['total_duration']:.1f} с\n"
+                    f"Калорії: {summary['total_calories']} ккал\n"
+                    f"Середня ЧСС: {summary['avg_heart_rate']:.0f} уд/хв\n"
+                    f"Максимальна ЧСС: {summary['max_heart_rate']:.0f} уд/хв"
+                )
+                messagebox.showinfo("Підсумок симуляції", message)
+
+        # Зупинка оновлення графіків - не потрібно, само зупиниться
+
+        # Оновлення кнопок
+        self.start_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+
+    def change_activity(self):
+        """Змінити активність під час симуляції"""
+        if not self.engine or not self.engine.running:
+            return
+
+        activity_type_str = self.activity_var.get()
+        speed = self.speed_var.get()
+
+        # Створення активності з параметрами зі слайдера
+        if activity_type_str == ActivityType.REST.value:
+            activity = create_rest_activity()
+        elif activity_type_str == ActivityType.WALK.value:
+            activity = create_walk_activity(speed=min(speed, 8), incline=0)
+        elif activity_type_str == ActivityType.RUN.value:
+            activity = create_run_activity(speed=max(speed, 6), incline=0)
+        else:
+            activity = create_rest_activity()
+
+        self.engine.set_activity(activity)
+
+    def update_metrics(self, metrics):
+        """Оновити відображення метрик з формулами"""
+        self.current_metrics = metrics
+
+        # ФОРМУЛИ РОЗРАХУНКУ
+        reserve = metrics['max_heart_rate'] - metrics['resting_heart_rate']
+        activity = self.engine.activity if self.engine else None
+        intensity = activity.get_intensity_multiplier() if activity else 0
+
+        # Оновити текст метрик + ФОРМУЛИ
+        text = (
+            f"ЧСС: {metrics['heart_rate']} уд/хв (Формула: ЧССспокою + резерв×інтенс = {metrics['resting_heart_rate']} + {reserve}×{intensity:.2f})  |  "
+            f"Дихання: {metrics['breathing_rate']} вд/хв (ЧСС/співвідн)  |  "
+            f"VO₂: {metrics['vo2']} л/хв  |  "
+            f"Калорії: {metrics['calories']} ккал  |  "
+            f"Зона: {metrics['zone_name']}"
+        )
+        self.metrics_label.config(text=text)
+
+    def update_charts(self):
+        """Оновлення графіків з реалістичними сигналами"""
+        if not self.engine or not self.engine.running:
+            return
+
+        metrics = self.engine.get_current_metrics()
+
+        # Очищення графіків
+        self.ax1.clear()
+        self.ax2.clear()
+
+        # Генерація РЕАЛІСТИЧНОЇ ЕКГ з піками QRS
+        time_ecg, ecg_signal = generate_ecg_signal(
+            heart_rate=metrics['heart_rate'],
+            duration=5.0,
+            sampling_rate=250
+        )
+
+        # Графік ЕКГ (КАРДІОГРАМА з піками!)
+        self.ax1.plot(time_ecg, ecg_signal, 'r-', linewidth=1)
+        self.ax1.set_title(f'ЕКГ - Кардіограма ({metrics["heart_rate"]} уд/хв)', fontsize=12, fontweight='bold')
+        self.ax1.set_xlabel('Час (с)')
+        self.ax1.set_ylabel('Амплітуда', color='red')
+        self.ax1.tick_params(axis='y', labelcolor='red')
+        self.ax1.grid(True, alpha=0.3, linestyle='--')
+        self.ax1.set_xlim([0, 5])
+
+        # Генерація СИНУСОЇДИ дихання
+        time_breath, breath_signal = generate_breathing_signal(
+            breathing_rate=metrics['breathing_rate'],
+            duration=10.0,
+            sampling_rate=50
+        )
+
+        # Графік дихання (СИНУСОЇДА!)
+        self.ax2.plot(time_breath, breath_signal, 'b-', linewidth=2)
+        self.ax2.set_title(f'Дихання - Синусоїда ({metrics["breathing_rate"]:.1f} вд/хв)', fontsize=12, fontweight='bold')
+        self.ax2.set_xlabel('Час (с)')
+        self.ax2.set_ylabel('Амплітуда', color='blue')
+        self.ax2.tick_params(axis='y', labelcolor='blue')
+        self.ax2.grid(True, alpha=0.3, linestyle='--')
+        self.ax2.fill_between(time_breath, breath_signal, alpha=0.3, color='lightblue')
+        self.ax2.set_xlim([0, 10])
+
+        self.fig.tight_layout()
+        self.canvas.draw()
+
+        # Повторити через 500 мс
+        self.root.after(500, self.update_charts)
+
+
+def main():
+    """Головна функція"""
+    root = tk.Tk()
+    app = HeartBeatApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

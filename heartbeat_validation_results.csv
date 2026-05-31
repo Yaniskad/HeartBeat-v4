@@ -1,0 +1,697 @@
+"""
+Фізіологічна модель - розрахунки ЧСС, дихання та інших метрик
+"""
+
+import numpy as np
+from typing import Tuple
+from loguru import logger
+
+from .user_profile import UserProfile
+from .activity import Activity, ActivityType
+
+
+class PhysiologyModel:
+    """
+    Головна фізіологічна модель для розрахунку всіх метрик
+
+    Використовує науково обгрунтовані формули та коефіцієнти
+    """
+
+    def __init__(self, user_profile: UserProfile):
+        """
+        Ініціалізація моделі
+
+        Args:
+            user_profile: Профіль користувача
+        """
+        self.profile = user_profile
+        logger.info(f"Фізіологічна модель створена для {user_profile}")
+
+    def calculate_heart_rate(self, activity: Activity) -> int:
+        """
+        Розрахунок частоти серцевих скорочень (ЧСС)
+
+        Використовує метод Карвонена з модифікаціями
+
+        Args:
+            activity: Поточна активність
+
+        Returns:
+            int: ЧСС в ударах на хвилину
+        """
+        # Базові значення
+        max_hr = self.profile.max_heart_rate
+        rest_hr = self.profile.resting_heart_rate
+        reserve = max_hr - rest_hr
+
+        # Отримуємо множник інтенсивності з активності
+        intensity = activity.get_intensity_multiplier()
+
+        # Формула Карвонена: ЧСС = ЧСС_спокою + (резерв × інтенсивність)
+        target_hr = rest_hr + (reserve * intensity)
+
+        # Додаткові модифікатори
+        # 1. Втома ПІДВИЩУЄ ЧСС (організм працює менш ефективно!)
+        # При втомі серце б'ється ШВИДШЕ для того ж навантаження
+        fatigue_increase = (self.profile.fatigue_level / 100) * 0.20  # До +20% при 100% втомі
+        target_hr *= (1 + fatigue_increase)
+
+        # 2. Дегідратація збільшує ЧСС
+        if self.profile.hydration < 60:
+            dehydration_factor = 1 + (60 - self.profile.hydration) / 100
+            target_hr *= dehydration_factor
+
+        # 3. Недавня їжа може вплинути
+        if self.profile.last_meal_hours < 1:
+            target_hr += 5  # Легке підвищення після їжі
+
+        # 4. Стрес СИЛЬНО підвищує ЧСС при навантаженні (окрім базового впливу)
+        if intensity > 0.1:  # Навіть при легкій активності
+            stress_increase = (self.profile.stress_level / 100) * 0.20  # До +20% при 100% стресу!
+            target_hr *= (1 + stress_increase)
+
+        # Обмеження в реалістичних межах
+        target_hr = max(rest_hr, min(max_hr, int(target_hr)))
+
+        logger.debug(
+            f"ЧСС розраховано: {target_hr} уд/хв "
+            f"(активність: {activity.type.value}, інтенсивність: {intensity:.2f})"
+        )
+
+        return target_hr
+
+    def calculate_breathing_rate(self, heart_rate: int, activity: Activity) -> float:
+        """
+        Розрахунок частоти дихання
+
+        Базується на співвідношенні ЧСС/Дихання
+
+        Args:
+            heart_rate: Поточна ЧСС
+            activity: Поточна активність
+
+        Returns:
+            float: Частота дихання (вдихів на хвилину)
+        """
+        rest_hr = self.profile.resting_heart_rate
+
+        # Базове співвідношення ЧСС:Дихання (РЕАЛІСТИЧНІ ДАНІ)
+        # Спокій: ~5:1 (70 ЧСС / 14 дихання)
+        # Легка: ~4.5:1 (110 ЧСС / 24 дихання)
+        # Середня: ~4:1 (140 ЧСС / 35 дихання)
+        # Висока: ~3.2:1 (170 ЧСС / 53 дихання)
+        # Максимальна: ~2.7:1 (190 ЧСС / 70 дихання)
+        if heart_rate < rest_hr * 1.3:
+            ratio = 5.0  # Спокій
+        elif heart_rate < rest_hr * 1.6:
+            ratio = 4.5  # Легка активність
+        elif heart_rate < rest_hr * 2.0:
+            ratio = 4.0  # Середня активність
+        elif heart_rate < rest_hr * 2.4:
+            ratio = 3.2  # Висока інтенсивність
+        else:
+            ratio = 2.7  # Максимальна інтенсивність
+
+        breathing_rate = heart_rate / ratio
+
+        # Корекція на медичні стани
+        if self.profile.medical_conditions.asthma:
+            breathing_rate *= 1.15  # Астма збільшує частоту
+
+        # Корекція на стрес
+        stress_factor = 1 + (self.profile.stress_level / 100) * 0.2
+        breathing_rate *= stress_factor
+
+        # Обмеження: 8-80 вдихів/хв (при максимальному навантаженні може бути до 80!)
+        breathing_rate = max(8, min(80, breathing_rate))
+
+        return round(breathing_rate, 1)
+
+    def calculate_tidal_volume(self, breathing_rate: float, activity: Activity) -> int:
+        """
+        Розрахунок дихального об'єму (об'єм одного вдиху)
+
+        Args:
+            breathing_rate: Частота дихання
+            activity: Поточна активність
+
+        Returns:
+            int: Дихальний об'єм в мл
+        """
+        # Базовий дихальний об'єм у спокої: 500 мл
+        base_volume = 500
+
+        # При навантаженні об'єм збільшується до 2500-3000 мл
+        intensity = activity.get_intensity_multiplier()
+
+        # Чим вища інтенсивність, тим більший об'єм
+        # Але є обернена залежність: дуже часте дихання = менший об'єм
+        if breathing_rate > 40:
+            # Дуже часте дихання
+            tidal_volume = base_volume * (1 + intensity * 2)
+        else:
+            # Нормальне/помірне дихання
+            tidal_volume = base_volume * (1 + intensity * 3.5)
+
+        # Стать впливає на об'єм легень (чоловіки +15%)
+        if self.profile.sex.value == "чоловіча":
+            tidal_volume *= 1.15
+
+        # Обмеження: 400-3500 мл
+        tidal_volume = max(400, min(3500, int(tidal_volume)))
+
+        return tidal_volume
+
+    def calculate_minute_ventilation(
+        self, breathing_rate: float, tidal_volume: int
+    ) -> float:
+        """
+        Розрахунок хвилинної вентиляції легень
+
+        Args:
+            breathing_rate: Частота дихання (вд/хв)
+            tidal_volume: Дихальний об'єм (мл)
+
+        Returns:
+            float: Хвилинна вентиляція (л/хв)
+        """
+        # MV = частота × об'єм
+        minute_ventilation = (breathing_rate * tidal_volume) / 1000  # Переводимо в літри
+        return round(minute_ventilation, 1)
+
+    def calculate_vo2(self, heart_rate: int, activity: Activity) -> float:
+        """
+        Розрахунок споживання кисню (VO2)
+
+        Args:
+            heart_rate: Поточна ЧСС
+            activity: Поточна активність
+
+        Returns:
+            float: VO2 в л/хв
+        """
+        # Формула на основі MET
+        intensity = activity.get_intensity_multiplier()
+
+        # Для спокою: зберігаємо базовий MET (не множимо на 0!)
+        # Для активності: MET × інтенсивність
+        if intensity == 0.0:  # Спокій
+            met = activity.type.met_value  # 1.0 MET - базальний метаболізм
+        else:
+            met = activity.type.met_value * intensity
+
+        # VO2 = MET × 3.5 × вага / 1000
+        vo2 = (met * 3.5 * self.profile.weight) / 1000
+
+        # Корекція на рівень тренованості
+        fitness_bonus = {
+            "новачок": 0.85,
+            "любитель": 0.92,
+            "середній": 1.0,
+            "спортсмен": 1.15,
+            "професіонал": 1.25,
+        }
+        vo2 *= fitness_bonus.get(self.profile.fitness_level.value, 1.0)
+
+        return round(vo2, 2)
+
+    def calculate_calories(
+        self, activity: Activity, duration_minutes: float
+    ) -> int:
+        """
+        Розрахунок спалених калорій
+
+        Args:
+            activity: Поточна активність
+            duration_minutes: Тривалість в хвилинах
+
+        Returns:
+            int: Спалені калорії
+        """
+        calories_per_min = activity.get_calories_per_minute(self.profile.weight)
+        total_calories = calories_per_min * duration_minutes
+
+        return int(total_calories)
+
+    def calculate_power_watts(self, activity: Activity) -> float:
+        """
+        Розрахунок миттєвої потужності енергозатрат у Ватах
+
+        Args:
+            activity: Поточна активність
+
+        Returns:
+            float: Потужність в Ватах (Дж/с)
+        """
+        # Отримуємо інтенсивність
+        intensity = activity.get_intensity_multiplier()
+        met = activity.type.met_value
+
+        # Для спокою: зберігаємо базовий MET (не множимо на 0!)
+        if intensity == 0.0:  # Спокій
+            effective_met = met  # 1.0 MET - базальний метаболізм
+        else:
+            effective_met = met * intensity
+
+        # Формула: (MET × вага в кг × 3.5) / 200 = ккал/хв
+        calories_per_min = (effective_met * self.profile.weight * 3.5) / 200
+
+        # Конвертація: 1 ккал/хв = 69.78 Вт
+        # (1 ккал = 4184 Дж, 1 хв = 60 сек, 4184/60 = 69.78)
+        power_watts = calories_per_min * 69.78
+
+        return round(power_watts, 1)
+
+    def calculate_critical_state(
+        self, heart_rate: int, duration_minutes: float, fatigue: float
+    ) -> dict:
+        """
+        Розрахунок критичного стану та часу до коллапсу
+
+        Враховує:
+        - ЧСС в небезпечній зоні (>85% для ожиріння, >90% для всіх)
+        - Рівень втоми
+        - ІМТ користувача
+
+        Args:
+            heart_rate: Поточна ЧСС
+            duration_minutes: Тривалість навантаження
+            fatigue: Рівень втоми (0-100%)
+
+        Returns:
+            dict: Інформація про критичний стан
+        """
+        max_hr = self.profile.max_heart_rate
+        hr_percent = (heart_rate / max_hr) * 100
+        bmi = self.profile.bmi
+
+        # Визначення критичних порогів залежно від стану
+        if bmi >= 30:
+            # Для ожиріння - критична зона вже при 85%
+            danger_threshold = 85
+            critical_threshold = 90
+        elif bmi >= 25:
+            # Для надмірної ваги
+            danger_threshold = 88
+            critical_threshold = 93
+        else:
+            # Для нормальної ваги
+            danger_threshold = 90
+            critical_threshold = 95
+
+        is_danger = hr_percent > danger_threshold
+        is_critical = hr_percent > critical_threshold
+
+        # Множники тренованості для розрахунку часу витривалості
+        fitness_multipliers = {
+            "новачок": 0.5,        # Нетренований - вдвічі швидше втомлюється
+            "любитель": 0.7,       # Любитель - швидше
+            "середній": 1.0,       # Базовий рівень
+            "спортсмен": 1.3,      # Тренований - +30%
+            "професіонал": 1.5,    # Професіонал - +50%
+        }
+
+        # Розрахунок часу до коллапсу (імітація "Долгої прогулки")
+        time_to_collapse = None
+        risk_level = "НОРМА"
+
+        if is_critical:
+            # КРИТИЧНА ЗОНА - час до коллапсу залежить від багатьох факторів
+            # Базовий час: 30 хвилин при критичній ЧСС ДЛЯ ТРЕНОВАНОЇ ЛЮДИНИ З НОРМАЛЬНОЮ ВАГОЮ
+            base_time = 30
+
+            # Корекція на ІМТ (ожиріння = НАБАГАТО менше часу!)
+            # Науковий факт: екстремальне ожиріння + максимальне навантаження = СМЕРТЕЛЬНО
+            if bmi >= 45:
+                base_time *= 0.08  # 2.4 хвилини - КРИТИЧНО МАЛО! Морбідне ожиріння III ступеня
+            elif bmi >= 40:
+                base_time *= 0.12  # 3.6 хвилини - морбідне ожиріння (BMI 40-45)
+            elif bmi >= 35:
+                base_time *= 0.2   # 6 хвилин - тяжке ожиріння класу III
+            elif bmi >= 30:
+                base_time *= 0.35  # 10.5 хвилин - ожиріння класу I-II
+            elif bmi >= 27:
+                base_time *= 0.5   # 15 хвилин - помірна надмірна вага
+            elif bmi >= 25:
+                base_time *= 0.7   # 21 хвилина - легка надмірна вага
+
+            # Корекція на рівень тренованості (ожиріння + низька тренованість = фатально!)
+            # Навіть професійний спортсмен з ожирінням не протримається довго
+            fitness_mult = fitness_multipliers.get(self.profile.fitness_level.value, 1.0)
+            base_time *= fitness_mult
+
+            # Корекція на втому (чим більше втома, тим менше часу)
+            # При втомі організм працює на межі - час до коллапсу різко скорочується
+            fatigue_factor = 1 - (fatigue / 100) * 0.7  # ПОСИЛЕНО: було 0.5, стало 0.7
+            base_time *= fatigue_factor
+
+            # Корекція на перевищення порогу ЧСС - чим вище ЧСС, тим швидше смерть!
+            hr_excess = (hr_percent - critical_threshold) / 5  # кожні +5% ЧСС
+            base_time *= (1 - hr_excess * 0.15)  # ПОСИЛЕНО: було -10%, стало -15% за кожні +5% ЧСС
+
+            # Віднімаємо вже пройдений час
+            time_to_collapse = max(0.5, base_time - duration_minutes)  # Мінімум 30 секунд
+            risk_level = "💀 КРИТИЧНО"
+
+        elif is_danger:
+            # НЕБЕЗПЕЧНА ЗОНА - попередження
+            # Час до переходу в критичну зону
+            base_time = 60  # 1 година для нормальної ваги
+
+            # Для ожиріння - набагато швидше переходить у критичний стан
+            if bmi >= 45:
+                base_time *= 0.15  # 9 хвилин
+            elif bmi >= 40:
+                base_time *= 0.25  # 15 хвилин
+            elif bmi >= 35:
+                base_time *= 0.35  # 21 хвилина
+            elif bmi >= 30:
+                base_time *= 0.5   # 30 хвилин
+            elif bmi >= 25:
+                base_time *= 0.7   # 42 хвилини
+
+            # Корекція на тренованість
+            fitness_mult = fitness_multipliers.get(self.profile.fitness_level.value, 1.0)
+            base_time *= fitness_mult
+
+            fatigue_factor = 1 - (fatigue / 100) * 0.4  # ПОСИЛЕНО: було 0.3
+            base_time *= fatigue_factor
+
+            time_to_collapse = max(2, base_time - duration_minutes)  # Мінімум 2 хвилини
+            risk_level = "⚠️ НЕБЕЗПЕКА"
+
+        elif fatigue > 80:
+            # Висока втома без критичної ЧСС
+            time_to_collapse = 60 - duration_minutes  # Ще година максимум
+            risk_level = "😰 ВИСНАЖЕННЯ"
+
+        return {
+            "is_danger": is_danger,
+            "is_critical": is_critical,
+            "hr_percent": hr_percent,
+            "time_to_collapse_minutes": time_to_collapse,
+            "risk_level": risk_level,
+            "danger_threshold": danger_threshold,
+            "critical_threshold": critical_threshold,
+        }
+
+    def calculate_hrv(self, heart_rate: int, activity: Activity) -> int:
+        """
+        Розрахунок варіабельності серцевого ритму (HRV)
+
+        Args:
+            heart_rate: Поточна ЧСС
+            activity: Поточна активність
+
+        Returns:
+            int: HRV в мілісекундах
+        """
+        # Базова HRV у спокої: 40-100 мс
+        # При навантаженні знижується
+        base_hrv = 70  # мс
+
+        rest_hr = self.profile.resting_heart_rate
+        intensity = (heart_rate - rest_hr) / (self.profile.max_heart_rate - rest_hr)
+
+        # Чим вища інтенсивність, тим нижча HRV
+        hrv = base_hrv * (1 - intensity * 0.7)
+
+        # Рівень тренованості покращує HRV
+        fitness_bonus = {
+            "новачок": 0.8,
+            "любитель": 0.9,
+            "середній": 1.0,
+            "спортсмен": 1.2,
+            "професіонал": 1.4,
+        }
+        hrv *= fitness_bonus.get(self.profile.fitness_level.value, 1.0)
+
+        # Стрес знижує HRV
+        stress_factor = 1 - (self.profile.stress_level / 100) * 0.3
+        hrv *= stress_factor
+
+        # Обмеження: 10-150 мс
+        hrv = max(10, min(150, int(hrv)))
+
+        return hrv
+
+    def calculate_body_temperature(self, activity: Activity) -> float:
+        """
+        Розрахунок температури тіла під час активності
+
+        Args:
+            activity: Поточна активність
+
+        Returns:
+            float: Температура тіла в °C
+        """
+        # Нормальна температура: 36.6°C
+        base_temp = 36.6
+
+        # При навантаженні може підніматися до 38-39°C
+        intensity = activity.get_intensity_multiplier()
+        temp_increase = intensity * 1.5
+
+        body_temp = base_temp + temp_increase
+
+        # Обмеження: 36.0-39.5°C
+        body_temp = max(36.0, min(39.5, body_temp))
+
+        return round(body_temp, 1)
+
+    def get_heart_rate_zone(self, heart_rate: int) -> Tuple[str, str]:
+        """
+        Визначення зони пульсу
+
+        Args:
+            heart_rate: Поточна ЧСС
+
+        Returns:
+            Tuple[str, str]: (назва зони, колір)
+        """
+        zones = self.profile.get_heart_rate_zones()
+
+        for zone_name, (min_hr, max_hr) in zones.items():
+            if min_hr <= heart_rate <= max_hr:
+                # Визначаємо колір зони
+                color_map = {
+                    "спокій": "#2196F3",  # Синій
+                    "жиросжигання": "#4CAF50",  # Зелений
+                    "аеробна": "#FFC107",  # Жовтий
+                    "анаеробна": "#FF9800",  # Помаранчевий
+                    "максимальна": "#F44336",  # Червоний
+                }
+                return zone_name, color_map.get(zone_name, "#9E9E9E")
+
+        return "невідомо", "#9E9E9E"
+
+    def calculate_all_metrics(
+        self, activity: Activity, duration_minutes: float = 0
+    ) -> dict:
+        """
+        Розрахунок всіх метрик одночасно
+
+        Args:
+            activity: Поточна активність
+            duration_minutes: Тривалість активності
+
+        Returns:
+            dict: Словник з усіма метриками
+        """
+        # Основні розрахунки
+        heart_rate = self.calculate_heart_rate(activity)
+        breathing_rate = self.calculate_breathing_rate(heart_rate, activity)
+        tidal_volume = self.calculate_tidal_volume(breathing_rate, activity)
+        minute_ventilation = self.calculate_minute_ventilation(
+            breathing_rate, tidal_volume
+        )
+        vo2 = self.calculate_vo2(heart_rate, activity)
+        hrv = self.calculate_hrv(heart_rate, activity)
+        body_temp = self.calculate_body_temperature(activity)
+        zone_name, zone_color = self.get_heart_rate_zone(heart_rate)
+
+        # НОВИНКА: Миттєва потужність у Ватах
+        power_watts = self.calculate_power_watts(activity)
+
+        # Калорії (якщо вказана тривалість)
+        calories = 0
+        if duration_minutes > 0:
+            calories = self.calculate_calories(activity, duration_minutes)
+
+        # НОВИНКА: Критичний стан ("Довга прогулянка")
+        critical_state = self.calculate_critical_state(
+            heart_rate, duration_minutes, self.profile.fatigue_level
+        )
+
+        metrics = {
+            "heart_rate": heart_rate,
+            "breathing_rate": breathing_rate,
+            "tidal_volume": tidal_volume,
+            "minute_ventilation": minute_ventilation,
+            "vo2": vo2,
+            "hrv": hrv,
+            "body_temperature": body_temp,
+            "zone_name": zone_name,
+            "zone_color": zone_color,
+            "calories": calories,
+            "power_watts": power_watts,  # НОВИНКА
+            "critical_state": critical_state,  # НОВИНКА
+            "max_heart_rate": self.profile.max_heart_rate,
+            "resting_heart_rate": self.profile.resting_heart_rate,
+        }
+
+        logger.debug(f"Всі метрики розраховано: {metrics}")
+
+        return metrics
+
+
+# Допоміжні функції для генерації реалістичних сигналів
+
+
+def generate_heartbeat_signal(
+    heart_rate: int, hrv: int, duration: float, sampling_rate: int = 100
+) -> np.ndarray:
+    """
+    Генерація реалістичного сигналу серцебиття з HRV
+
+    Args:
+        heart_rate: ЧСС в уд/хв
+        hrv: Варіабельність в мс
+        duration: Тривалість в секундах
+        sampling_rate: Частота дискретизації в Гц
+
+    Returns:
+        np.ndarray: Масив значень сигналу
+    """
+    num_samples = int(duration * sampling_rate)
+    time = np.linspace(0, duration, num_samples)
+
+    # Середній інтервал між ударами
+    mean_interval = 60 / heart_rate  # секунди
+
+    # Генерація інтервалів з HRV
+    num_beats = int(duration / mean_interval) + 1
+    intervals = np.random.normal(
+        mean_interval, hrv / 1000, num_beats
+    )  # HRV в секундах
+    intervals = np.maximum(intervals, mean_interval * 0.7)  # Обмеження знизу
+
+    # Кумулятивна сума для часових позицій ударів
+    beat_times = np.cumsum(intervals)
+    beat_times = beat_times[beat_times < duration]
+
+    # Створення сигналу ЕКГ
+    signal = np.zeros(num_samples)
+
+    for beat_time in beat_times:
+        # Індекс у масиві
+        beat_index = int(beat_time * sampling_rate)
+        if beat_index < num_samples:
+            # Імітація QRS комплексу (спрощена форма)
+            # P-хвиля (невеликий підйом)
+            if beat_index > 10:
+                signal[beat_index - 10 : beat_index - 5] += np.linspace(0, 0.2, 5)
+                signal[beat_index - 5 : beat_index] += np.linspace(0.2, 0, 5)
+
+            # QRS комплекс (різкий пік)
+            if beat_index + 5 < num_samples:
+                signal[beat_index - 2 : beat_index] += np.array([-0.3, -0.5])
+                signal[beat_index : beat_index + 3] += np.array([2.0, 1.5, 0.5])
+
+            # T-хвиля (повільний спад)
+            if beat_index + 20 < num_samples:
+                signal[beat_index + 5 : beat_index + 20] += np.linspace(0, 0.5, 15)
+                signal[beat_index + 20 : beat_index + 35] += np.linspace(0.5, 0, 15)
+
+    # Додавання невеликого шуму
+    noise = np.random.normal(0, 0.05, num_samples)
+    signal += noise
+
+    return signal
+
+
+def generate_breathing_signal(
+    breathing_rate: float, duration: float, sampling_rate: int = 100
+) -> np.ndarray:
+    """
+    Генерація реалістичного сигналу дихання
+
+    Args:
+        breathing_rate: Частота дихання вд/хв
+        duration: Тривалість в секундах
+        sampling_rate: Частота дискретизації в Гц
+
+    Returns:
+        np.ndarray: Масив значень сигналу
+    """
+    num_samples = int(duration * sampling_rate)
+    time = np.linspace(0, duration, num_samples)
+
+    # Частота дихання в Гц
+    freq = breathing_rate / 60
+
+    # Синусоїда для імітації дихання
+    # Вдих трохи швидший за видих (асиметрія)
+    signal = np.sin(2 * np.pi * freq * time)
+
+    # Додаємо асиметрію (вдих швидший)
+    signal = np.where(signal > 0, signal**0.7, -((-signal) ** 0.7))
+
+    # Нормалізація
+    signal = (signal + 1) / 2  # 0 до 1
+
+    # Додавання невеликого шуму
+    noise = np.random.normal(0, 0.02, num_samples)
+    signal += noise
+
+    return signal
+
+
+if __name__ == "__main__":
+    from .user_profile import UserProfile, Sex, FitnessLevel
+    from .activity import create_run_activity, create_rest_activity
+
+    # Тестування моделі
+    print("=== Тест фізіологічної моделі ===\n")
+
+    # Створюємо профіль
+    user = UserProfile(
+        height=175, weight=70, age=30, sex=Sex.MALE, fitness_level=FitnessLevel.INTERMEDIATE
+    )
+
+    print(f"Користувач: {user}\n")
+
+    # Ініціалізуємо модель
+    model = PhysiologyModel(user)
+
+    # Тест 1: Спокій
+    print("--- Стан спокою ---")
+    rest = create_rest_activity()
+    metrics_rest = model.calculate_all_metrics(rest)
+    print(f"ЧСС: {metrics_rest['heart_rate']} уд/хв")
+    print(f"Дихання: {metrics_rest['breathing_rate']} вд/хв")
+    print(f"VO2: {metrics_rest['vo2']} л/хв")
+    print(f"Зона: {metrics_rest['zone_name']}\n")
+
+    # Тест 2: Біг
+    print("--- Біг (12 км/год) ---")
+    run = create_run_activity(speed=12, incline=0)
+    metrics_run = model.calculate_all_metrics(run, duration_minutes=30)
+    print(f"ЧСС: {metrics_run['heart_rate']} уд/хв")
+    print(f"Дихання: {metrics_run['breathing_rate']} вд/хв")
+    print(f"Об'єм вдиху: {metrics_run['tidal_volume']} мл")
+    print(f"VO2: {metrics_run['vo2']} л/хв")
+    print(f"HRV: {metrics_run['hrv']} мс")
+    print(f"Температура: {metrics_run['body_temperature']}°C")
+    print(f"Зона: {metrics_run['zone_name']}")
+    print(f"Калорії (30 хв): {metrics_run['calories']} ккал\n")
+
+    # Тест 3: Генерація сигналів
+    print("--- Генерація сигналів ---")
+    hr_signal = generate_heartbeat_signal(
+        metrics_run["heart_rate"], metrics_run["hrv"], duration=10
+    )
+    print(f"Сигнал серцебиття: {len(hr_signal)} точок за 10 секунд")
+
+    breath_signal = generate_breathing_signal(metrics_run["breathing_rate"], duration=10)
+    print(f"Сигнал дихання: {len(breath_signal)} точок за 10 секунд")
